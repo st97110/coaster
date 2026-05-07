@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WebGL 自動雲霄飛車</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; overflow: hidden; height: 100%;
+    background: #000;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  canvas { display: block; }
+  #info {
+    position: absolute; top: 14px; left: 14px;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.45);
+    padding: 10px 14px; border-radius: 8px;
+    font-size: 13px; line-height: 1.6;
+    pointer-events: none;
+    user-select: none;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+  #info .title { font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+  kbd {
+    background: #fff; color: #000;
+    padding: 1px 6px; border-radius: 3px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    border: 1px solid rgba(0,0,0,0.2);
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="info">
+  <div class="title">WebGL 自動雲霄飛車</div>
+  按 <kbd>V</kbd> 切換視角（跟隨 / 第一人稱 / 環繞）
+</div>
+<script>
+'use strict';
+
+const canvas = document.getElementById('glcanvas');
+const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
+if (!gl) {
+  document.body.innerHTML = '<div style="color:#fff; padding:30px; font-family:sans-serif;">您的瀏覽器不支援 WebGL</div>';
+  throw new Error('No WebGL support');
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width  = Math.floor(window.innerWidth  * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  canvas.style.width  = window.innerWidth  + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- vec / mat ----------
+const V = {
+  add:   (a,b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]],
+  sub:   (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]],
+  scale: (a,s) => [a[0]*s, a[1]*s, a[2]*s],
+  dot:   (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2],
+  cross: (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+  len:   (a)   => Math.hypot(a[0],a[1],a[2]),
+  norm:  (a)   => { const l = Math.hypot(a[0],a[1],a[2]); return l > 1e-9 ? [a[0]/l,a[1]/l,a[2]/l] : [0,0,0]; },
+  lerp:  (a,b,t) => [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t]
+};
+
+const Mat4 = {
+  identity() {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  },
+  perspective(fovy, aspect, near, far) {
+    const f = 1/Math.tan(fovy/2);
+    const nf = 1/(near-far);
+    return new Float32Array([
+      f/aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far+near)*nf, -1,
+      0, 0, 2*far*near*nf, 0
+    ]);
+  },
+  lookAt(eye, center, up) {
+    const f = V.norm(V.sub(center, eye));
+    const s = V.norm(V.cross(f, up));
+    const u = V.cross(s, f);
+    return new Float32Array([
+      s[0], u[0], -f[0], 0,
+      s[1], u[1], -f[1], 0,
+      s[2], u[2], -f[2], 0,
+      -V.dot(s,eye), -V.dot(u,eye), V.dot(f,eye), 1
+    ]);
+  },
+  // local +X→B(right), +Y→N(up), +Z→T(forward)
+  fromBasis(p, T, N, B) {
+    return new Float32Array([
+      B[0], B[1], B[2], 0,
+      N[0], N[1], N[2], 0,
+      T[0], T[1], T[2], 0,
+      p[0], p[1], p[2], 1
+    ]);
+  }
+};
+
+function rodrigues(v, axis, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const dotAV = V.dot(axis, v);
+  return V.add(
+    V.add(V.scale(v, c), V.scale(V.cross(axis, v), s)),
+    V.scale(axis, dotAV * (1 - c))
+  );
+}
+
+// ---------- track ----------
+function trackPos(t) {
+  t = ((t % 1) + 1) % 1;
+  const a = t * Math.PI * 2;
+  const R = 78;
+  let x = R * Math.cos(a);
+  let z = R * Math.sin(a);
+  let y = 24 + 13 * Math.sin(a * 3) + 6 * Math.cos(a * 2 + 0.5);
+
+  // vertical loop
+  const l0 = 0.62, l1 = 0.74;
+  if (t >= l0 && t <= l1) {
+    const s = (t - l0) / (l1 - l0);
+    const la = s * Math.PI * 2;
+    const lr = 17;
+    y += lr * (1 - Math.cos(la));
+    const am = (l0 + l1) * 0.5 * Math.PI * 2;
+    const tx = -Math.sin(am);
+    const tz =  Math.cos(am);
+    x += lr * Math.sin(la) * tx;
+    z += lr * Math.sin(la) * tz;
+  }
+  return [x, y, z];
+}
+
+const NSAMP = 1000;
+const frames = [];
+
+(function buildFrames() {
+  const pts = [];
+  for (let i = 0; i < NSAMP; i++) pts.push(trackPos(i / NSAMP));
+  const tans = [];
+  for (let i = 0; i < NSAMP; i++) {
+    const a = pts[(i + 1) % NSAMP];
+    const b = pts[(i - 1 + NSAMP) % NSAMP];
+    tans.push(V.norm(V.sub(a, b)));
+  }
+  let up = [0, 1, 0];
+  let proj = V.sub(up, V.scale(tans[0], V.dot(up, tans[0])));
+  if (V.len(proj) < 1e-6) proj = [1, 0, 0];
+  up = V.norm(proj);
+
+  for (let i = 0; i < NSAMP; i++) {
+    if (i > 0) {
+      const t0 = tans[i-1], t1 = tans[i];
+      const axis = V.cross(t0, t1);
+      const axisLen = V.len(axis);
+      if (axisLen > 1e-9) {
+        const dot01 = Math.max(-1, Math.min(1, V.dot(t0, t1)));
+        const angle = Math.acos(dot01);
+        up = rodrigues(up, V.scale(axis, 1/axisLen), angle);
+      }
+      up = V.sub(up, V.scale(tans[i], V.dot(up, tans[i])));
+      up = V.norm(up);
+    }
+    const T = tans[i];
+    const N = up;
+    const B = V.norm(V.cross(T, N));
+    frames.push({ p: pts[i], T, N, B });
+  }
+})();
+
+const arcLen = [0];
+let trackLength = 0;
+for (let i = 1; i <= NSAMP; i++) {
+  trackLength += V.len(V.sub(frames[i % NSAMP].p, frames[(i-1) % NSAMP].p));
+  arcLen.push(trackLength);
+}
+function arcToT(s) {
+  s = ((s % trackLength) + trackLength) % trackLength;
+  let lo = 0, hi = NSAMP;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arcLen[mid] < s) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === 0) return 0;
+  const i = lo - 1;
+  const f = (s - arcLen[i]) / (arcLen[i+1] - arcLen[i]);
+  return ((i + f) / NSAMP);
+}
+function frameAt(t) {
+  t = ((t % 1) + 1) % 1;
+  const idx = t * NSAMP;
+  const i0 = Math.floor(idx) % NSAMP;
+  const i1 = (i0 + 1) % NSAMP;
+  const f = idx - Math.floor(idx);
+  const f0 = frames[i0], f1 = frames[i1];
+  return {
+    p: V.lerp(f0.p, f1.p, f),
+    T: V.norm(V.lerp(f0.T, f1.T, f)),
+    N: V.norm(V.lerp(f0.N, f1.N, f)),
+    B: V.norm(V.lerp(f0.B, f1.B, f))
+  };
+}
+const maxHeight = Math.max(...frames.map(fr => fr.p[1]));
+
+// ---------- shaders ----------
+function compileShader(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    console.error('shader compile:', gl.getShaderInfoLog(sh), '\n', src);
+    throw new Error('shader');
+  }
+  return sh;
+}
+function makeProgram(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    console.error('link:', gl.getProgramInfoLog(p));
+    throw new Error('link');
+  }
+  return p;
+}
+
+const mainProgram = makeProgram(
+  `attribute vec3 a_pos;
+   attribute vec3 a_normal;
+   attribute vec3 a_color;
+   uniform mat4 u_view, u_proj, u_model;
+   varying vec3 v_normal, v_color, v_world;
+   void main() {
+     vec4 world = u_model * vec4(a_pos, 1.0);
+     gl_Position = u_proj * u_view * world;
+     v_normal = mat3(u_model) * a_normal;
+     v_color = a_color;
+     v_world = world.xyz;
+   }`,
+  `precision highp float;
+   varying vec3 v_normal, v_color, v_world;
+   uniform vec3 u_lightDir, u_camPos;
+   void main() {
+     vec3 n = normalize(v_normal);
+     vec3 ld = normalize(u_lightDir);
+     float diff = max(dot(n, ld), 0.0);
+     float backlit = max(dot(n, -ld), 0.0) * 0.15;
+     float amb = 0.34;
+     vec3 col = v_color * (diff * 0.75 + amb + backlit);
+     vec3 viewDir = normalize(u_camPos - v_world);
+     vec3 ref = reflect(-ld, n);
+     float spec = pow(max(dot(viewDir, ref), 0.0), 28.0) * 0.22;
+     col += vec3(spec);
+     float dist = length(u_camPos - v_world);
+     float fog = clamp((dist - 90.0) / 280.0, 0.0, 1.0);
+     vec3 fogColor = vec3(0.74, 0.85, 0.95);
+     col = mix(col, fogColor, fog);
+     gl_FragColor = vec4(col, 1.0);
+   }`
+);
+const skyProgram = makeProgram(
+  `attribute vec2 a_pos;
+   varying vec2 v_pos;
+   void main() { gl_Position = vec4(a_pos, 0.999, 1.0); v_pos = a_pos; }`,
+  `precision mediump float;
+   varying vec2 v_pos;
+   void main() {
+     float t = (v_pos.y + 1.0) * 0.5;
+     vec3 top = vec3(0.30, 0.55, 0.92);
+     vec3 mid = vec3(0.66, 0.82, 0.97);
+     vec3 bot = vec3(0.96, 0.90, 0.78);
+     vec3 col = mix(bot, mid, smoothstep(0.0, 0.45, t));
+     col = mix(col, top, smoothstep(0.45, 1.0, t));
+     gl_FragColor = vec4(col, 1.0);
+   }`
+);
+
+const mainAttr = {
+  pos:    gl.getAttribLocation(mainProgram, 'a_pos'),
+  normal: gl.getAttribLocation(mainProgram, 'a_normal'),
+  color:  gl.getAttribLocation(mainProgram, 'a_color')
+};
+const mainUni = {
+  view:     gl.getUniformLocation(mainProgram, 'u_view'),
+  proj:     gl.getUniformLocation(mainProgram, 'u_proj'),
+  model:    gl.getUniformLocation(mainProgram, 'u_model'),
+  lightDir: gl.getUniformLocation(mainProgram, 'u_lightDir'),
+  camPos:   gl.getUniformLocation(mainProgram, 'u_camPos')
+};
+const skyAttr = { pos: gl.getAttribLocation(skyProgram, 'a_pos') };
+
+// ---------- mesh helpers ----------
+function makeMesh(positions, normals, colors, indices) {
+  const N = positions.length / 3;
+  const data = new Float32Array(N * 9);
+  for (let i = 0; i < N; i++) {
+    data[i*9+0] = positions[i*3+0];
+    data[i*9+1] = positions[i*3+1];
+    data[i*9+2] = positions[i*3+2];
+    data[i*9+3] = normals[i*3+0];
+    data[i*9+4] = normals[i*3+1];
+    data[i*9+5] = normals[i*3+2];
+    data[i*9+6] = colors[i*3+0];
+    data[i*9+7] = colors[i*3+1];
+    data[i*9+8] = colors[i*3+2];
+  }
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+  const ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  let indexType;
+  if (N > 65535) {
+    if (!gl.getExtension('OES_element_index_uint')) {
+      console.warn('OES_element_index_uint missing, mesh may be too large');
+    }
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices), gl.STATIC_DRAW);
+    indexType = gl.UNSIGNED_INT;
+  } else {
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+    indexType = gl.UNSIGNED_SHORT;
+  }
+  return { vbo, ibo, count: indices.length, indexType };
+}
+
+function addBox(positions, normals, colors, indices, center, axisX, axisY, axisZ, sx, sy, sz, color) {
+  const hx = sx*0.5, hy = sy*0.5, hz = sz*0.5;
+  const corner = (ix, iy, iz) =>
+    V.add(V.add(V.add(center, V.scale(axisX, ix*hx)), V.scale(axisY, iy*hy)), V.scale(axisZ, iz*hz));
+  const faces = [
+    { n: axisX,                ixs: [[ 1,-1,-1],[ 1, 1,-1],[ 1, 1, 1],[ 1,-1, 1]] },
+    { n: V.scale(axisX,-1),    ixs: [[-1,-1, 1],[-1, 1, 1],[-1, 1,-1],[-1,-1,-1]] },
+    { n: axisY,                ixs: [[-1, 1,-1],[-1, 1, 1],[ 1, 1, 1],[ 1, 1,-1]] },
+    { n: V.scale(axisY,-1),    ixs: [[-1,-1, 1],[-1,-1,-1],[ 1,-1,-1],[ 1,-1, 1]] },
+    { n: axisZ,                ixs: [[ 1,-1, 1],[ 1, 1, 1],[-1, 1, 1],[-1,-1, 1]] },
+    { n: V.scale(axisZ,-1),    ixs: [[-1,-1,-1],[-1, 1,-1],[ 1, 1,-1],[ 1,-1,-1]] }
+  ];
+  for (const f of faces) {
+    const base = positions.length / 3;
+    for (const [ix, iy, iz] of f.ixs) {
+      const p = corner(ix, iy, iz);
+      positions.push(p[0], p[1], p[2]);
+      normals.push(f.n[0], f.n[1], f.n[2]);
+      colors.push(color[0], color[1], color[2]);
+    }
+    indices.push(base, base+1, base+2, base, base+2, base+3);
+  }
+}
+
+// ---------- build meshes ----------
+function buildRails() {
+  const positions = [], normals = [], colors = [], indices = [];
+  const railR = 0.22, railOffset = 1.5, segs = 6;
+  const colA = [0.90, 0.90, 0.94];
+  for (let side = -1; side <= 1; side += 2) {
+    const base = positions.length / 3;
+    for (let i = 0; i <= NSAMP; i++) {
+      const f = frames[i % NSAMP];
+      const c = V.add(f.p, V.scale(f.B, side * railOffset));
+      for (let j = 0; j < segs; j++) {
+        const a = j / segs * Math.PI * 2;
+        const cs = Math.cos(a), sn = Math.sin(a);
+        const o = V.add(V.scale(f.N, cs * railR), V.scale(f.B, sn * railR));
+        const p = V.add(c, o);
+        const n = V.norm(o);
+        positions.push(p[0], p[1], p[2]);
+        normals.push(n[0], n[1], n[2]);
+        colors.push(colA[0], colA[1], colA[2]);
+      }
+    }
+    for (let i = 0; i < NSAMP; i++) {
+      for (let j = 0; j < segs; j++) {
+        const a = base + i*segs + j;
+        const b = base + i*segs + (j+1) % segs;
+        const c = base + (i+1)*segs + j;
+        const d = base + (i+1)*segs + (j+1) % segs;
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+  }
+  return makeMesh(positions, normals, colors, indices);
+}
+function buildTies() {
+  const positions = [], normals = [], colors = [], indices = [];
+  const color = [0.55, 0.34, 0.20];
+  const colorAlt = [0.46, 0.28, 0.16];
+  for (let i = 0; i < NSAMP; i += 8) {
+    const f = frames[i];
+    const c = (i % 16 === 0) ? color : colorAlt;
+    addBox(positions, normals, colors, indices, f.p, f.B, f.N, f.T, 4.2, 0.4, 0.7, c);
+  }
+  return makeMesh(positions, normals, colors, indices);
+}
+function buildSupports() {
+  const positions = [], normals = [], colors = [], indices = [];
+  const col = [0.58, 0.55, 0.50];
+  for (let i = 0; i < NSAMP; i += 22) {
+    const f = frames[i];
+    if (V.dot(f.N, [0,1,0]) < 0.5) continue;
+    if (f.p[1] < 1.5) continue;
+    const top = f.p;
+    const center = [top[0], top[1] * 0.5, top[2]];
+    addBox(positions, normals, colors, indices,
+      center, [1,0,0], [0,1,0], [0,0,1],
+      0.7, top[1], 0.7, col);
+  }
+  return makeMesh(positions, normals, colors, indices);
+}
+function buildGround() {
+  const positions = [], normals = [], colors = [], indices = [];
+  const N = 40, size = 700, half = size / 2;
+  const grid = [];
+  for (let i = 0; i <= N; i++) {
+    grid.push([]);
+    for (let j = 0; j <= N; j++) {
+      const x = -half + i * size / N;
+      const z = -half + j * size / N;
+      const noise = (Math.sin(i * 7.13 + j * 5.71) * 43758.5453) % 1;
+      const t = (Math.abs(noise) % 1);
+      const c = [0.32 + 0.10*t, 0.50 + 0.10*t, 0.22 + 0.08*t];
+      const idx = positions.length / 3;
+      positions.push(x, 0, z);
+      normals.push(0, 1, 0);
+      colors.push(c[0], c[1], c[2]);
+      grid[i].push(idx);
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const a = grid[i][j], b = grid[i+1][j], c = grid[i][j+1], d = grid[i+1][j+1];
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+  return makeMesh(positions, normals, colors, indices);
+}
+function buildScenery() {
+  const positions = [], normals = [], colors = [], indices = [];
+  let seed = 9151;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed / 0x7fffffff;
+  };
+  // trees outside the track
+  for (let i = 0; i < 130; i++) {
+    const ang = rand() * Math.PI * 2;
+    const dist = 105 + rand() * 200;
+    const x = Math.cos(ang) * dist;
+    const z = Math.sin(ang) * dist;
+    const h = 5 + rand() * 6;
+    addBox(positions, normals, colors, indices,
+      [x, h*0.5, z], [1,0,0], [0,1,0], [0,0,1],
+      1.0, h, 1.0, [0.40 + rand()*0.10, 0.26, 0.16]);
+    const lh = 4 + rand()*2;
+    addBox(positions, normals, colors, indices,
+      [x, h + lh*0.5, z], [1,0,0], [0,1,0], [0,0,1],
+      lh, lh, lh,
+      [0.16 + rand()*0.15, 0.45 + rand()*0.20, 0.18]);
+  }
+  // distant mountains
+  for (let i = 0; i < 22; i++) {
+    const a = i / 22 * Math.PI * 2 + rand()*0.05;
+    const dist = 380 + rand() * 40;
+    const x = Math.cos(a) * dist;
+    const z = Math.sin(a) * dist;
+    const h = 50 + rand() * 60;
+    const w = 70 + rand() * 30;
+    addBox(positions, normals, colors, indices,
+      [x, h*0.5, z], [1,0,0], [0,1,0], [0,0,1],
+      w, h, w, [0.42 + rand()*0.06, 0.42 + rand()*0.06, 0.50 + rand()*0.06]);
+  }
+  return makeMesh(positions, normals, colors, indices);
+}
+function buildCart() {
+  const positions = [], normals = [], colors = [], indices = [];
+  const X = [1,0,0], Y = [0,1,0], Z = [0,0,1];
+  const red    = [0.88, 0.18, 0.18];
+  const dark   = [0.58, 0.10, 0.10];
+  const seat   = [0.18, 0.18, 0.22];
+  const wheel  = [0.10, 0.10, 0.10];
+  const accent = [0.96, 0.86, 0.22];
+
+  addBox(positions, normals, colors, indices, [0, 1.0, 0],   X, Y, Z, 3.0, 1.4, 5.0, red);
+  addBox(positions, normals, colors, indices, [0, 0.3, 0],   X, Y, Z, 2.8, 0.4, 5.5, dark);
+  addBox(positions, normals, colors, indices, [0, 1.4, 2.6], X, Y, Z, 2.2, 0.6, 1.2, red);
+  addBox(positions, normals, colors, indices, [0, 1.8, 3.1], X, Y, Z, 1.8, 0.3, 0.6, accent);
+  addBox(positions, normals, colors, indices, [0, 2.0,-2.4], X, Y, Z, 0.4, 1.0, 0.6, accent);
+  for (const z of [-0.8, 0.8]) {
+    addBox(positions, normals, colors, indices, [0, 2.0, z], X, Y, Z, 2.6, 1.0, 0.25, seat);
+  }
+  addBox(positions, normals, colors, indices, [ 1.51, 1.0, 0], X, Y, Z, 0.06, 0.32, 4.6, accent);
+  addBox(positions, normals, colors, indices, [-1.51, 1.0, 0], X, Y, Z, 0.06, 0.32, 4.6, accent);
+  for (const dz of [-1.7, 1.7]) {
+    for (const dx of [-1.4, 1.4]) {
+      addBox(positions, normals, colors, indices, [dx, 0.2, dz], X, Y, Z, 0.4, 0.5, 0.7, wheel);
+    }
+  }
+  return makeMesh(positions, normals, colors, indices);
+}
+
+const meshRails    = buildRails();
+const meshTies     = buildTies();
+const meshSupports = buildSupports();
+const meshGround   = buildGround();
+const meshScenery  = buildScenery();
+const meshCart     = buildCart();
+
+// fullscreen sky quad
+const skyVbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, skyVbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+
+// ---------- animation ----------
+let cartArc = 0;
+let lastTime = performance.now();
+let viewMode = 0;
+let cinematicAng = 0;
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'v' || e.key === 'V') {
+    viewMode = (viewMode + 1) % 3;
+  }
+});
+
+function drawMesh(mesh, modelMat) {
+  gl.uniformMatrix4fv(mainUni.model, false, modelMat);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+  const stride = 9 * 4;
+  gl.enableVertexAttribArray(mainAttr.pos);
+  gl.vertexAttribPointer(mainAttr.pos, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(mainAttr.normal);
+  gl.vertexAttribPointer(mainAttr.normal, 3, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(mainAttr.color);
+  gl.vertexAttribPointer(mainAttr.color, 3, gl.FLOAT, false, stride, 24);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.ibo);
+  gl.drawElements(gl.TRIANGLES, mesh.count, mesh.indexType, 0);
+}
+
+function tick(now) {
+  const dt = Math.min(0.05, (now - lastTime) * 0.001);
+  lastTime = now;
+
+  // energy-conservation speed: faster at low points, slower at peaks
+  const t = arcToT(cartArc);
+  const f = frameAt(t);
+  const h = f.p[1];
+  const energy = 90 + (maxHeight + 8) * 14;
+  const v = Math.sqrt(Math.max(140, 2 * (energy - 14 * h)));
+  cartArc += v * dt;
+
+  // camera
+  const aspect = canvas.width / canvas.height;
+  const proj = Mat4.perspective(60 * Math.PI / 180, aspect, 0.5, 1400);
+  let eye, target, upDir;
+  if (viewMode === 0) {
+    const back = 9.5, upOff = 4.2;
+    eye = V.add(V.add(f.p, V.scale(f.T, -back)), V.scale(f.N, upOff));
+    target = V.add(f.p, V.scale(f.T, 6));
+    upDir = f.N;
+  } else if (viewMode === 1) {
+    eye = V.add(f.p, V.scale(f.N, 1.6));
+    target = V.add(eye, V.scale(f.T, 6));
+    upDir = f.N;
+  } else {
+    cinematicAng += dt * 0.08;
+    const r = 230;
+    eye = [Math.cos(cinematicAng) * r, 95, Math.sin(cinematicAng) * r];
+    target = [0, 30, 0];
+    upDir = [0, 1, 0];
+  }
+  const view = Mat4.lookAt(eye, target, upDir);
+
+  // render
+  gl.clearColor(0.74, 0.85, 0.95, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  // sky first
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(skyProgram);
+  gl.bindBuffer(gl.ARRAY_BUFFER, skyVbo);
+  gl.enableVertexAttribArray(skyAttr.pos);
+  gl.vertexAttribPointer(skyAttr.pos, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  // scene
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.enable(gl.CULL_FACE);
+  gl.cullFace(gl.BACK);
+
+  gl.useProgram(mainProgram);
+  gl.uniformMatrix4fv(mainUni.proj, false, proj);
+  gl.uniformMatrix4fv(mainUni.view, false, view);
+  gl.uniform3f(mainUni.lightDir, 0.5, 1.0, 0.3);
+  gl.uniform3f(mainUni.camPos, eye[0], eye[1], eye[2]);
+
+  const I = Mat4.identity();
+  drawMesh(meshGround,   I);
+  drawMesh(meshScenery,  I);
+  drawMesh(meshSupports, I);
+  drawMesh(meshTies,     I);
+  drawMesh(meshRails,    I);
+
+  const cartCenter = V.add(f.p, V.scale(f.N, 0.7));
+  drawMesh(meshCart, Mat4.fromBasis(cartCenter, f.T, f.N, f.B));
+
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
